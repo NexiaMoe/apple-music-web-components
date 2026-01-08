@@ -1,7 +1,7 @@
 import { html, css, LitElement } from 'lit';
 import { property, state, query } from 'lit/decorators.js';
 
-const VERSION = '0.6.3';
+const VERSION = '0.6.3-ani';
 const INSTRUMENTAL_THRESHOLD_MS = 3000; // Show ellipsis for gaps >= 3s
 
 const KPOE_SERVERS = [
@@ -386,6 +386,23 @@ export class AmLyrics extends LitElement {
   @property({ type: Boolean })
   interpolate = true;
 
+  @property({ type: Boolean })
+  romaji = false;
+
+  // Kuroshiro instance for romaji conversion
+  private kuroshiro: any = null;
+
+  private kuroshiroLoading = false;
+
+  private kuroshiroLoaded = false;
+
+  private romajiCache: Map<string, string> = new Map();
+
+  // Store original lyrics for toggle support
+  private originalLyrics?: LyricsLine[];
+
+  private isRomajiConverting = false;
+
   @property({ type: Number })
   duration?: number;
 
@@ -455,6 +472,242 @@ export class AmLyrics extends LitElement {
     }
   }
 
+  // Check if text contains Japanese characters
+  private static containsJapanese(text: string): boolean {
+    if (!text) return false;
+    return /[\u3040-\u30FF\u31F0-\u9FFF]/.test(text);
+  }
+
+  // Load Kuroshiro from CDN
+  private async loadKuroshiro(): Promise<boolean> {
+    if (this.kuroshiroLoaded) return true;
+    if (this.kuroshiroLoading) {
+      // Wait for existing load to complete
+      return new Promise(resolve => {
+        const checkLoad = setInterval(() => {
+          if (!this.kuroshiroLoading) {
+            clearInterval(checkLoad);
+            resolve(this.kuroshiroLoaded);
+          }
+        }, 100);
+      });
+    }
+
+    this.kuroshiroLoading = true;
+    try {
+      // Monkey-patch XMLHttpRequest to redirect dictionary requests to CDN
+      if (!(window as any)._originalXHROpen) {
+        (window as any)._originalXHROpen = XMLHttpRequest.prototype.open;
+        XMLHttpRequest.prototype.open = function (
+          method: string,
+          url: any,
+          ...rest: any[]
+        ) {
+          const urlStr = url.toString();
+          if (urlStr.includes('/dict/') && urlStr.includes('.dat.gz')) {
+            const filename = urlStr.split('/').pop();
+            const cdnUrl = `https://cdn.jsdelivr.net/npm/kuromoji@0.1.2/dict/${filename}`;
+            return (window as any)._originalXHROpen.call(
+              this,
+              method,
+              cdnUrl,
+              ...rest,
+            );
+          }
+          return (window as any)._originalXHROpen.call(
+            this,
+            method,
+            url,
+            ...rest,
+          );
+        };
+      }
+
+      // Load Kuroshiro from CDN
+      if (!(window as any).Kuroshiro) {
+        await AmLyrics.loadScript(
+          'https://unpkg.com/kuroshiro@1.2.0/dist/kuroshiro.min.js',
+        );
+      }
+
+      // Load Kuromoji analyzer from CDN
+      if (!(window as any).KuromojiAnalyzer) {
+        await AmLyrics.loadScript(
+          'https://unpkg.com/kuroshiro-analyzer-kuromoji@1.1.0/dist/kuroshiro-analyzer-kuromoji.min.js',
+        );
+      }
+
+      const Kuroshiro =
+        (window as any).Kuroshiro.default || (window as any).Kuroshiro;
+      const KuromojiAnalyzer =
+        (window as any).KuromojiAnalyzer.default ||
+        (window as any).KuromojiAnalyzer;
+
+      this.kuroshiro = new Kuroshiro();
+      await this.kuroshiro.init(new KuromojiAnalyzer({ dictPath: '/dict/' }));
+
+      this.kuroshiroLoaded = true;
+      this.kuroshiroLoading = false;
+      // eslint-disable-next-line no-console
+      console.log('✓ Kuroshiro loaded for romaji conversion');
+      return true;
+    } catch (error) {
+      // eslint-disable-next-line no-console
+      console.error('✗ Failed to load Kuroshiro:', error);
+      this.kuroshiroLoaded = false;
+      this.kuroshiroLoading = false;
+      return false;
+    }
+  }
+
+  // Helper to load external scripts
+  private static loadScript(src: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (document.querySelector(`script[src="${src}"]`)) {
+        resolve();
+        return;
+      }
+      const script = document.createElement('script');
+      script.src = src;
+      script.onload = () => resolve();
+      script.onerror = () => reject(new Error(`Failed to load script: ${src}`));
+      document.head.appendChild(script);
+    });
+  }
+
+  // Convert text to romaji with caching
+  private async convertToRomaji(text: string): Promise<string> {
+    if (!text) return text;
+
+    // Check cache first
+    if (this.romajiCache.has(text)) {
+      return this.romajiCache.get(text)!;
+    }
+
+    if (!this.kuroshiroLoaded) {
+      const success = await this.loadKuroshiro();
+      if (!success) return text;
+    }
+
+    try {
+      const result = await this.kuroshiro.convert(text, {
+        to: 'romaji',
+        mode: 'spaced',
+        romajiSystem: 'hepburn',
+      });
+      this.romajiCache.set(text, result);
+      return result;
+    } catch (error) {
+      console.warn('Romaji conversion failed:', error);
+      return text;
+    }
+  }
+
+  // Convert syllables to romaji with proportional timing distribution
+  private async convertSyllablesToRomaji(
+    syllables: Syllable[],
+  ): Promise<Syllable[]> {
+    if (syllables.length === 0) return syllables;
+
+    // Check if any syllable contains Japanese
+    const hasJapanese = syllables.some(s => AmLyrics.containsJapanese(s.text));
+    if (!hasJapanese) return syllables;
+
+    // Extract full text and timing info
+    const fullText = syllables.map(s => s.text).join('');
+    const totalStart = syllables[0].timestamp;
+    const totalEnd = syllables[syllables.length - 1].endtime;
+    const totalDuration = totalEnd - totalStart;
+
+    // Convert to romaji (with spaces between words)
+    const romajiText = await this.convertToRomaji(fullText);
+    if (romajiText === fullText) return syllables;
+
+    // Split into characters, keeping track of word boundaries
+    const romajiChars = romajiText.split('');
+    if (romajiChars.length === 0) return syllables;
+
+    // Count non-space characters for timing distribution
+    const nonSpaceChars = romajiChars.filter(c => c !== ' ').length;
+    if (nonSpaceChars === 0) return syllables;
+
+    // Distribute timing proportionally across NON-SPACE characters only
+    // Spaces get zero duration but are included for display
+    const charDuration = totalDuration / nonSpaceChars;
+    const newSyllables: Syllable[] = [];
+    let charIndex = 0;
+    const romajiIdx = 0;
+
+    romajiChars.forEach(char => {
+      if (char === ' ') {
+        // Space - add with same timestamp as previous char's endtime
+        // (no duration, but displayed for word separation)
+        const prevEnd =
+          newSyllables.length > 0
+            ? newSyllables[newSyllables.length - 1].endtime
+            : totalStart;
+        newSyllables.push({
+          text: ' ',
+          part: false,
+          timestamp: prevEnd,
+          endtime: prevEnd,
+        });
+      } else {
+        // Regular character - gets proportional timing
+        const timestamp = totalStart + charIndex * charDuration;
+        const endtime = totalStart + (charIndex + 1) * charDuration;
+        charIndex += 1;
+
+        newSyllables.push({
+          text: char,
+          part: false,
+          timestamp,
+          endtime,
+        });
+      }
+    });
+
+    return newSyllables;
+  }
+
+  // Apply romaji conversion to all lyrics lines
+  private async applyRomajiConversion(): Promise<void> {
+    if (!this.lyrics) return;
+
+    // eslint-disable-next-line no-console
+    console.log('Applying romaji conversion to lyrics...');
+
+    // Pre-load Kuroshiro before conversion
+    const success = await this.loadKuroshiro();
+    if (!success) {
+      // eslint-disable-next-line no-console
+      console.warn('Kuroshiro failed to load, skipping romaji conversion');
+      return;
+    }
+
+    // Convert each line's syllables (process all lines in parallel)
+    const conversionPromises = this.lyrics.map(async line => {
+      // Convert main text syllables
+      if (line.text && line.text.length > 0) {
+        // eslint-disable-next-line no-param-reassign
+        line.text = await this.convertSyllablesToRomaji(line.text);
+      }
+
+      // Convert background text syllables
+      if (line.backgroundText && line.backgroundText.length > 0) {
+        // eslint-disable-next-line no-param-reassign
+        line.backgroundText = await this.convertSyllablesToRomaji(
+          line.backgroundText,
+        );
+      }
+    });
+
+    await Promise.all(conversionPromises);
+
+    // eslint-disable-next-line no-console
+    console.log('✓ Romaji conversion complete');
+  }
+
   private async fetchLyrics() {
     this.isLoading = true;
     this.lyrics = undefined;
@@ -476,6 +729,15 @@ export class AmLyrics extends LitElement {
         if (youLyResult && youLyResult.lines.length > 0) {
           this.lyrics = youLyResult.lines;
           this.lyricsSource = youLyResult.source ?? 'LyricsPlus (KPoe)';
+
+          // Store original lyrics for toggle support
+          this.originalLyrics = JSON.parse(JSON.stringify(youLyResult.lines));
+
+          // Apply romaji conversion if enabled
+          if (this.romaji) {
+            await this.applyRomajiConversion();
+          }
+
           this.onLyricsLoaded();
           return;
         }
@@ -923,6 +1185,29 @@ export class AmLyrics extends LitElement {
       }
 
       return; // Exit early, don't process other changes
+    }
+
+    // Handle romaji toggle
+    if (
+      changedProperties.has('romaji') &&
+      this.lyrics &&
+      !this.isRomajiConverting
+    ) {
+      if (this.romaji) {
+        // Turning ON: Store original and convert
+        if (!this.originalLyrics || this.originalLyrics.length === 0) {
+          this.originalLyrics = JSON.parse(JSON.stringify(this.lyrics));
+        }
+        this.isRomajiConverting = true;
+        this.applyRomajiConversion().then(() => {
+          this.isRomajiConverting = false;
+          this.requestUpdate();
+        });
+      } else if (this.originalLyrics && this.originalLyrics.length > 0) {
+        // Turning OFF: Restore original Japanese
+        this.lyrics = JSON.parse(JSON.stringify(this.originalLyrics));
+        this.requestUpdate();
+      }
     }
 
     if (
@@ -1787,21 +2072,22 @@ export class AmLyrics extends LitElement {
         ${renderContent()}
         ${!this.isLoading
           ? html`
-            <footer class="lyrics-footer">
-              <div class="footer-content">
-                <span class="source-info">Source: ${sourceLabel}</span>
-                <span class="version-info">
-                  v${VERSION} •
-                  
-                    <a href="https://github.com/uimaxbai/apple-music-web-components"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    >Star me on GitHub</a
-                  >
-                </span>
-              </div>
-            </footer>
-          `
+              <footer class="lyrics-footer">
+                <div class="footer-content">
+                  <span class="source-info">Source: ${sourceLabel}</span>
+                  <span class="version-info">
+                    v${VERSION} •
+
+                    <a
+                      href="https://github.com/uimaxbai/apple-music-web-components"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      >Star me on GitHub</a
+                    >
+                  </span>
+                </div>
+              </footer>
+            `
           : ''}
       </div>
     `;
